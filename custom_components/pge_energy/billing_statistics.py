@@ -483,7 +483,8 @@ async def async_cleanup_orphaned_billing_entity_mirrors(
         done = asyncio.Event()
 
         def _on_done() -> None:
-            done.set()
+            # The recorder invokes on_done on its own thread.
+            hass.loop.call_soon_threadsafe(done.set)
 
         try:
             get_instance(hass).async_clear_statistics(entity_ids, on_done=_on_done)
@@ -547,7 +548,8 @@ async def async_clear_bill_avg_temp_entity_statistics(
     done = asyncio.Event()
 
     def _on_done() -> None:
-        done.set()
+        # The recorder invokes on_done on its own thread.
+        hass.loop.call_soon_threadsafe(done.set)
 
     cleared = False
     try:

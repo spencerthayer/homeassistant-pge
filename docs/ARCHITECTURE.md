@@ -101,6 +101,10 @@ Auth blips and partial poll failures must **not** blank the panel or erase recor
 
 Implemented in `backfill.py` + helpers in `options.py`; wired from `__init__.py`.
 
+### Recorder cleanup
+
+Entry removal clears the account's external statistics. After setup, two one-time cleanups clear obsolete entity statistics for monetary billing sensors and bill-period average temperature. Home Assistant runs the `async_clear_statistics` completion callback on the recorder thread. Each callback uses `hass.loop.call_soon_threadsafe(done.set)` to wake the waiting task on the event loop. The existing 60-second timeout still applies if the recorder does not finish.
+
 ## Local UAT lifecycle
 
 | Script    | Role                                                                                                                           |
