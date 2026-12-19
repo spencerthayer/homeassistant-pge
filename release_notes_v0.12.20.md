@@ -1,16 +1,21 @@
-# v0.12.20 — Stop the token-persistence reload loop
+# v0.12.20 — Auth failure reasons and CAPTCHA poll handling
 
 **Release type:** PATCH
 
 ## Why this update
 
-Saving a renewed PGE bearer token was reloading the integration. Each reload logged in again, saved another token, and reloaded. Sync sensors flapped unavailable, and the repeated logins could lock the account. A stalled import-state write made that worse: every later save waited out a fresh 60-second window on the same parked write.
+A failed poll logged only `Authentication failed`, so the password, token, or portal error that caused it was discarded. A CAPTCHA or device challenge is a subclass of that same authentication error, and the poll treated it as a bad password. Home Assistant then asked for credentials that cannot satisfy the challenge.
 
 ## Changes
 
-- Token, title, and migration writes no longer reload the config entry. A settings change still reloads once. Reauth and Update credentials still reload once, and the listener does not add a second reload.
-- Unload retires the coordinator before it awaits, and cancels post-setup work. A replaced coordinator cannot persist a token, write a checkpoint, or start backfill. If platform unload fails, that coordinator stays the live one.
-- Each entry admits one network refresh per 60 seconds, including across reloads. Further attempts log `PGE reload loop detected`, keep the last sensor values, and run one deferred refresh when the window ends. A normal multi-hour schedule is not pulled forward. Cognito cooldown and a stalled import-state write wait until whichever deadline is later.
-- A known-stalled import-state write fails later saves, loads, and clears immediately. One follower writes the newest critical snapshot after the parked write finishes. The on-disk order, content dedupe, and `last_commit` exclusion are unchanged.
+- Both poll authentication paths now log a safe cause and the exception class, and store that same text on the last error and a tracked sync failure.
+- Usage GraphQL authentication, authorization, and other errors use a fixed category. Emails, account ids, tokens, and passwords from the server message are not copied into the exception or the poll log.
+- A CAPTCHA during the initial login, a proactive token check, or a 401 renewal keeps downloaded usage and billing, does not open a password reauth flow, and does not immediately retry the login. With nothing downloaded yet, the poll raises `UpdateFailed` instead of `ConfigEntryAuthFailed`.
+- MFA during poll start, or during a usage 401 renewal, raises `ConfigEntryAuthFailed`. It does not open Update credentials through the password soft-fail.
+- Setup and the options flow still reject CAPTCHA and MFA. Ordinary wrong-password failures still request one reauth flow until a later token acquisition resets that debounce.
 
-This does not change usage, billing, or Time of Day calculations.
+## Limitations
+
+- This does not solve CAPTCHA, and it does not show that any earlier outage was a challenge.
+- Billing GraphQL errors can still include server text. This release only changes the usage poll path that was hiding the cause.
+- Local verification used Home Assistant 2026.7.3. The report that prompted the fix was from 2026.10.4.

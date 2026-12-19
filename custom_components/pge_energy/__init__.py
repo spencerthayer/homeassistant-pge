@@ -158,6 +158,7 @@ def _attach_update_listener(entry: PGEConfigEntry) -> None:
 
     entry.async_on_unload(_retire_generation)
 
+
 BACKFILL_SCHEMA = vol.Schema(
     {
         vol.Required("entry_id"): cv.string,
