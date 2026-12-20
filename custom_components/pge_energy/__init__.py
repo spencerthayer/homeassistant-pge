@@ -8,7 +8,7 @@ from datetime import date, datetime
 
 import voluptuous as vol
 from homeassistant.components import persistent_notification
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import Event, HomeAssistant, ServiceCall
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
@@ -881,7 +881,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: PGEConfigEntry) -> bool
             await tariff_coord.async_stop(entry)
         with contextlib.suppress(Exception):
             # Land any coalesced write before the store cache is dropped.
-            await async_flush_import_state(hass, entry.entry_id)
+            await async_flush_import_state(hass, entry.entry_id, allow_retired=True)
         discard_store_cache(entry.entry_id)
         forget_resolver(entry.entry_id)
         hass.data[DOMAIN].pop(entry.entry_id, None)
@@ -924,6 +924,21 @@ async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     await async_clear_entry_statistics(hass, str(account_key))
 
 
+async def _async_post_setup_refresh(entry: PGEConfigEntry, coordinator: PGECoordinator) -> None:
+    """Refresh usage for post-setup.
+
+    ``async_config_entry_first_refresh`` is legal only while the entry is
+    ``SETUP_IN_PROGRESS``. Post-setup is a background task, and a deferred
+    resume runs after the entry is loaded, so that path uses a runtime refresh.
+    """
+    if entry.state is ConfigEntryState.SETUP_IN_PROGRESS:
+        await coordinator.async_config_entry_first_refresh()
+        return
+    await coordinator.async_refresh()
+    if isinstance(coordinator.last_exception, ConfigEntryAuthFailed):
+        raise coordinator.last_exception
+
+
 async def _async_post_setup_body(
     hass: HomeAssistant,
     entry: PGEConfigEntry,
@@ -940,7 +955,7 @@ async def _async_post_setup_body(
     try:
         await coordinator.async_start_tod()
         await coordinator.async_start_ptr()
-        await coordinator.async_config_entry_first_refresh()
+        await _async_post_setup_refresh(entry, coordinator)
     except ConfigEntryAuthFailed:
         _LOGGER.error("PGE authentication failed during initial refresh — update credentials")
         return

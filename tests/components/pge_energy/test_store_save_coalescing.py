@@ -969,6 +969,7 @@ async def test_restore_rechecks_epoch_under_lock(monkeypatch):
                 prior_payload,
                 state,
                 7,
+                state.persist_generation,
             )
         )
         await asyncio.sleep(0.05)  # restore passes the pre-lock guard, queues on the lock
@@ -1324,6 +1325,7 @@ async def test_restore_retries_until_parked_write_drains(monkeypatch):
                 prior.to_dict(),
                 state,
                 state.clear_epoch,
+                state.persist_generation,
             )
         )
         # Mid-first-window: the restore must be deferring behind the parked
@@ -1471,3 +1473,135 @@ async def test_storage_cooldown_survives_reload(monkeypatch):
         await follow
         assert held.calls == 2
         assert held.saves[-1]["sync_done"] == 2
+
+
+async def test_later_save_keeps_newer_checkpoint_over_deferred_snapshot(monkeypatch):
+    """After the stall ends, a landed checkpoint is not overwritten by the follower."""
+    monkeypatch.setattr(store_mod, "IMPORT_STATE_SAVE_TIMEOUT", 0.05)
+    release = asyncio.Event()
+
+    class _Held(_OrderedStore):
+        async def async_save(self, payload):
+            self.calls += 1
+            self.order.append(f"start:{payload.get('sync_done')}")
+            if payload.get("sync_done") == 1:
+                await release.wait()
+            self.saves.append(payload)
+            self.order.append(f"done:{payload.get('sync_done')}")
+
+    held = _Held()
+    hass = _FakeHass()
+    with patch.object(store_mod, "_store_for_entry", return_value=held):
+        first = ImportStoreData(account_key="k")
+        first.sync_done = 1
+        with pytest.raises(TimeoutError):
+            await async_save_import_state(hass, "entry1", first, critical=True)
+        second = ImportStoreData(account_key="k")
+        second.sync_done = 2
+        with pytest.raises(TimeoutError):
+            await async_save_import_state(hass, "entry1", second, critical=True)
+        state = store_mod._SAVE_STATES["entry1"]
+        follow = state.follow_task
+        assert follow is not None
+        follow.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await follow
+        assert state.deferred_snapshot is not None
+        assert state.deferred_snapshot["sync_done"] == 2
+
+        release.set()
+        parked = state.inflight
+        assert parked is not None
+        await parked
+        third = ImportStoreData(account_key="k")
+        third.sync_done = 3
+        await async_save_import_state(hass, "entry1", third, critical=True)
+        assert held.saves[-1]["sync_done"] == 3
+
+        await store_mod._run_deferred_follow(hass, "entry1", parked)
+        assert held.saves[-1]["sync_done"] == 3
+
+
+async def test_load_lands_deferred_snapshot_before_rebinding(monkeypatch):
+    """Reload writes the waiting snapshot before it binds a new store object."""
+    monkeypatch.setattr(store_mod, "IMPORT_STATE_SAVE_TIMEOUT", 0.05)
+    release = asyncio.Event()
+
+    class _Held(_OrderedStore):
+        async def async_save(self, payload):
+            self.calls += 1
+            if payload.get("sync_done") == 1:
+                await release.wait()
+            self.saves.append(payload)
+
+    held = _Held()
+    hass = _FakeHass()
+    with patch.object(store_mod, "_store_for_entry", return_value=held):
+        first = ImportStoreData(account_key="k")
+        first.sync_done = 1
+        with pytest.raises(TimeoutError):
+            await async_save_import_state(hass, "entry1", first, critical=True)
+        second = ImportStoreData(account_key="k")
+        second.sync_done = 2
+        with pytest.raises(TimeoutError):
+            await async_save_import_state(hass, "entry1", second, critical=True)
+        state = store_mod._SAVE_STATES["entry1"]
+        follow = state.follow_task
+        assert follow is not None
+        follow.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await follow
+
+        release.set()
+        parked = state.inflight
+        assert parked is not None
+        await parked
+        loaded = await async_load_import_state(hass, "entry1")
+        assert loaded.sync_done == 2
+        assert held.saves[-1]["sync_done"] == 2
+
+
+async def test_restore_yields_to_checkpoint_landed_during_backoff(monkeypatch):
+    """A failed-reset restore must not erase a recovery marker saved while it waited."""
+    monkeypatch.setattr(store_mod, "IMPORT_STATE_SAVE_TIMEOUT", 0.08)
+    hass = _FakeHass()
+
+    class _GatedStore(_OrderedStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.empty_started = asyncio.Event()
+            self.release_empty = asyncio.Event()
+
+        async def async_save(self, payload):
+            if payload.get("account_key") == "":
+                self.empty_started.set()
+                await self.release_empty.wait()
+            await super().async_save(payload)
+
+    gated = _GatedStore()
+    with patch.object(store_mod, "_store_for_entry", return_value=gated):
+        prior = ImportStoreData(
+            account_key="k",
+            sync_status="complete",
+            completed_local_dates=["2024-01-01"],
+        )
+        await async_save_import_state(hass, "entry1", prior, critical=True)
+
+        clearer = asyncio.create_task(async_clear_import_state(hass, "entry1"))
+        await gated.empty_started.wait()
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(clearer, 5.0)
+
+        # Restore is sleeping out the stall while the empty write is still parked.
+        await asyncio.sleep(0.02)
+        gated.release_empty.set()
+        parked = store_mod._SAVE_STATES["entry1"].inflight
+        if parked is not None:
+            await parked
+        marker = ImportStoreData(account_key="k", dirty_from="2024-05-01T00:00:00-08:00")
+        store_mod.bind_import_state_object(hass, "entry1", marker)
+        await async_save_import_state(hass, "entry1", marker, critical=True)
+        await asyncio.sleep(0.2)
+
+    assert gated.saves[-1]["dirty_from"] == "2024-05-01T00:00:00-08:00"
+    assert gated.saves[-1].get("completed_local_dates") != ["2024-01-01"]

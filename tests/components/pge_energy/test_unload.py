@@ -6,8 +6,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from custom_components.pge_energy import async_unload_entry
+from custom_components.pge_energy import store as store_mod
 from custom_components.pge_energy.const import DOMAIN
 from custom_components.pge_energy.coordinator import PGECoordinator
+from custom_components.pge_energy.store import async_save_import_state
 
 
 @pytest.mark.asyncio
@@ -149,3 +151,53 @@ async def test_failed_unload_keeps_entry_and_spares_sibling():
 
     second.persist_auth_to_entry()
     hass.config_entries.async_update_entry.assert_called_once()
+
+
+class _UnloadStore:
+    def __init__(self) -> None:
+        self.saves: list[dict] = []
+
+    async def async_save(self, payload):
+        self.saves.append(payload)
+
+    async def async_load(self):
+        return self.saves[-1] if self.saves else None
+
+
+@pytest.mark.asyncio
+async def test_unload_flush_persists_checkpoint_after_retire():
+    """Unload retires the store object, then the real flush still lands it."""
+    hass = MagicMock()
+    hass.data = {DOMAIN: {}}
+    hass.config_entries.async_unload_platforms = AsyncMock(return_value=True)
+    hass.services.async_remove = MagicMock()
+    hass.services.has_service = MagicMock(return_value=False)
+    hass.async_create_background_task = lambda target, name=None, eager_start=False: (
+        asyncio.get_running_loop().create_task(target)
+    )
+    coord = _coordinator(hass, "entry1")
+    fake = _UnloadStore()
+    store_mod._SAVE_STATES.clear()
+    store_mod._STORES.clear()
+    store_mod._RETIRED_OBJECTS.clear()
+    try:
+        with patch.object(store_mod, "_store_for_entry", return_value=fake):
+            data = coord._import_store
+            data.sync_done = 4
+            await async_save_import_state(hass, "entry1", data, critical=True)
+            data.sync_done = 5
+            await async_save_import_state(hass, "entry1", data, critical=False)
+
+            ok = await async_unload_entry(hass, coord.entry)
+            assert ok is True
+            assert coord.retired is True
+            assert fake.saves[-1]["sync_done"] == 5
+
+            data.sync_done = 6
+            discarded = await async_save_import_state(hass, "entry1", data, critical=True)
+            assert discarded is False
+            assert fake.saves[-1]["sync_done"] == 5
+    finally:
+        store_mod._SAVE_STATES.clear()
+        store_mod._STORES.clear()
+        store_mod._RETIRED_OBJECTS.clear()

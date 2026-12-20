@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from homeassistant.config_entries import ConfigEntryState
+from homeassistant.exceptions import ConfigEntryError
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
     async_test_home_assistant,
@@ -408,6 +410,7 @@ async def test_reload_refresh_post_setup_admits_once(monkeypatch, caplog):
 
     entry = MagicMock()
     entry.entry_id = "entry-setup"
+    entry.state = ConfigEntryState.SETUP_IN_PROGRESS
     with (
         patch("custom_components.pge_energy.async_cleanup_orphaned_billing_entity_mirrors", AsyncMock()),
         patch("custom_components.pge_energy.async_clear_bill_avg_temp_entity_statistics", AsyncMock()),
@@ -420,6 +423,7 @@ async def test_reload_refresh_post_setup_admits_once(monkeypatch, caplog):
         other = _install("entry-other")
         other_entry = MagicMock()
         other_entry.entry_id = "entry-other"
+        other_entry.state = ConfigEntryState.SETUP_IN_PROGRESS
         await _async_post_setup_body(hass, other_entry, other)
 
     assert refreshes == ["entry-setup", "entry-other"]
@@ -452,3 +456,116 @@ async def test_storage_cooldown_suppresses_poll(monkeypatch, caplog):
     assert "PGE reload loop detected" not in caplog.text
     assert timedelta(seconds=40) <= coord.update_interval <= timedelta(seconds=45)
     assert claim_refresh_admission("entry-stall") is True
+
+
+def _live_coordinator(hass, entry) -> PGECoordinator:
+    auth = MagicMock()
+    auth.account_key = entry.data[CONF_ACCOUNT_KEY]
+    auth.auth_mode = AUTH_MODE_CREDENTIAL
+    auth.ensure_valid_token = AsyncMock(side_effect=PGEConnectionError("down"))
+    auth.persistable_auth_data = MagicMock(return_value={CONF_BEARER_TOKEN: "tok"})
+    auth.cognito_rate_limit_remaining_seconds = MagicMock(return_value=0.0)
+    coord = PGECoordinator(hass, entry, auth, MagicMock())
+    coord.data = {"intervals": ["kept"], "failed_days": []}
+    coord._recent_intervals = ["kept"]
+    coord.async_start_tod = AsyncMock()
+    coord.async_start_ptr = AsyncMock()
+    coord.async_repair_dirty_if_needed = AsyncMock()
+    coord.async_repair_coarse_fine_if_needed = AsyncMock()
+    coord.async_refresh_lifetime_totals = AsyncMock()
+    return coord
+
+
+async def test_setup_refresh_uses_real_first_refresh_api():
+    """While setup is in progress, post-setup calls the real first-refresh API."""
+    async with async_test_home_assistant(load_registries=False) as hass:
+        entry = _add_entry(hass, entry_id="entry-first")
+        entry.mock_state(hass, ConfigEntryState.SETUP_IN_PROGRESS)
+        coord = _live_coordinator(hass, entry)
+        hass.data[DOMAIN] = {entry.entry_id: coord}
+        with (
+            patch("custom_components.pge_energy.async_cleanup_orphaned_billing_entity_mirrors", AsyncMock()),
+            patch("custom_components.pge_energy.async_clear_bill_avg_temp_entity_statistics", AsyncMock()),
+            patch("custom_components.pge_energy.async_migrate_signed_usage_split", AsyncMock()),
+            patch("custom_components.pge_energy._async_maybe_start_auto_backfill", AsyncMock()),
+        ):
+            await _async_post_setup_body(hass, entry, coord)
+        assert coord.auth_manager.ensure_valid_token.await_count == 1
+        await _stop_hass(hass)
+
+
+async def test_deferred_post_setup_refreshes_after_entry_loaded(monkeypatch):
+    """A deferred resume runs after LOADED, where the real first-refresh API raises."""
+    clock = {"now": 50_000.0}
+    monkeypatch.setattr(
+        "custom_components.pge_energy.coordinator._monotonic",
+        lambda: clock["now"],
+    )
+    scheduled: list = []
+
+    def _later(_hass, delay, action):
+        scheduled.append((delay, action))
+        return lambda: None
+
+    monkeypatch.setattr("custom_components.pge_energy.async_call_later", _later)
+    async with async_test_home_assistant(load_registries=False) as hass:
+        entry = _add_entry(hass, entry_id="entry-deferred")
+        entry.mock_state(hass, ConfigEntryState.LOADED)
+        coord = _live_coordinator(hass, entry)
+        hass.data[DOMAIN] = {entry.entry_id: coord}
+        with pytest.raises(ConfigEntryError):
+            await coord.async_config_entry_first_refresh()
+        assert coord.auth_manager.ensure_valid_token.await_count == 0
+
+        assert claim_refresh_admission(entry.entry_id) is True
+        with (
+            patch("custom_components.pge_energy.async_cleanup_orphaned_billing_entity_mirrors", AsyncMock()),
+            patch("custom_components.pge_energy.async_clear_bill_avg_temp_entity_statistics", AsyncMock()),
+            patch("custom_components.pge_energy.async_migrate_signed_usage_split", AsyncMock()),
+            patch("custom_components.pge_energy._async_maybe_start_auto_backfill", AsyncMock()),
+        ):
+            await _async_post_setup_body(hass, entry, coord)
+            assert scheduled
+            assert coord.auth_manager.ensure_valid_token.await_count == 0
+            clock["now"] += 60
+            await scheduled[-1][1](datetime.now(UTC))
+            task = coord._post_setup_task
+            assert task is not None
+            await task
+        assert coord.auth_manager.ensure_valid_token.await_count == 1
+        await _stop_hass(hass)
+
+
+async def test_manual_refresh_runs_inside_reload_cooldown(monkeypatch):
+    """A manual refresh inside the 60s window still polls and does not stay busy."""
+    clock = {"now": 60_000.0}
+    monkeypatch.setattr(
+        "custom_components.pge_energy.coordinator._monotonic",
+        lambda: clock["now"],
+    )
+    async with async_test_home_assistant(load_registries=False) as hass:
+        entry = _add_entry(hass, entry_id="entry-manual")
+        entry.mock_state(hass, ConfigEntryState.LOADED)
+        coord = _live_coordinator(hass, entry)
+        hass.data[DOMAIN] = {entry.entry_id: coord}
+        await coord._async_update_data()
+        assert coord.auth_manager.ensure_valid_token.await_count == 1
+        payload = await coord._async_update_data()
+        assert payload["intervals"] == ["kept"]
+        assert coord.auth_manager.ensure_valid_token.await_count == 1
+
+        started: list[asyncio.Task] = []
+        original = hass.async_create_background_task
+
+        def _capture(target, name, eager_start=True):
+            task = original(target, name, eager_start)
+            started.append(task)
+            return task
+
+        hass.async_create_background_task = _capture
+        await coord.async_start_refresh_job()
+        assert started
+        await started[-1]
+        assert coord.auth_manager.ensure_valid_token.await_count == 2
+        assert coord._refresh_job_active is False
+        await _stop_hass(hass)

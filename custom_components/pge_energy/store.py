@@ -78,6 +78,9 @@ class _SaveState:
     # put the same object back. ``None`` means there was no binding.
     bound_before_retire: int | None = None
     retire_bound_saved: bool = False
+    # Successful disk writes. A failed-reset restore captures this when it is
+    # scheduled and yields if a newer checkpoint lands before the restore writes.
+    persist_generation: int = 0
 
 
 class ImportStateStore(Store):
@@ -399,6 +402,17 @@ def _retired_object(entry_id: str, data: ImportStoreData) -> bool:
     return _RETIRED_OBJECTS.get(entry_id) == id(data)
 
 
+def _note_successful_write(state: _SaveState) -> None:
+    """Record a landed write and drop a deferred snapshot it has superseded."""
+    state.persist_generation += 1
+    follow = state.follow_task
+    if state.deferred_snapshot is not None and follow is not asyncio.current_task():
+        # A later save already wrote the newest checkpoint. The follower must
+        # not put the older deferred snapshot back on disk after that write.
+        state.deferred_snapshot = None
+        state.deferred_obj = None
+
+
 def _stall_remaining(state: _SaveState) -> float:
     """Seconds until a known-stalled inflight write may be reconciled again."""
     inflight = state.inflight
@@ -540,6 +554,7 @@ async def _write_payload(
     snapshot: dict[str, Any] | None = None,
     reset_token: tuple[int, bool] | None = None,
     identity_obj: ImportStoreData | None = None,
+    identity_exempt: bool = False,
 ) -> bool | None:
     """Serialize + dedupe + timed disk write; raises TimeoutError only when critical.
 
@@ -569,6 +584,7 @@ async def _write_payload(
             state=state,
             reset_token=reset_token,
             identity_obj=identity_obj,
+            identity_exempt=identity_exempt,
         )
 
 
@@ -680,6 +696,7 @@ async def _write_payload_locked(
     payload = snap
     digest = _payload_digest(payload)
     if digest == state.last_written_hash:
+        _note_successful_write(state)
         return True  # unchanged since the last successful write — skip disk entirely
     now_iso = datetime.now(UTC).isoformat()
     data.last_commit = now_iso
@@ -702,6 +719,7 @@ async def _write_payload_locked(
     if state.inflight is save_task:
         state.inflight = None
     state.last_written_hash = digest
+    _note_successful_write(state)
     return True
 
 
@@ -747,6 +765,7 @@ async def async_flush_import_state(
     data: ImportStoreData | None = None,
     snapshot: dict[str, Any] | None = None,
     reset_token: tuple[int, bool] | None = None,
+    allow_retired: bool = False,
 ) -> bool | None:
     """Persist any pending/coalesced import state to disk immediately.
 
@@ -756,6 +775,8 @@ async def async_flush_import_state(
     mutations during that wait cannot alter what lands. ``reset_token`` marks
     the reset generation captured at API entry: if a checkpoint reset crossed
     this call, the stale snapshot yields to the authoritative empty state.
+    ``allow_retired`` is the unload flush: retirement still rejects later
+    coordinator saves, and this flush writes the state already accepted.
     """
     state = _save_state(entry_id)
     if reset_token is None:
@@ -814,6 +835,7 @@ async def async_flush_import_state(
         snapshot=snapshot,
         reset_token=reset_token,
         identity_obj=data,
+        identity_exempt=allow_retired,
     )
     if snapshot is not None and not _reset_crossed(state, reset_token):
         # A non-critical save that arrived while we awaited the writing debounce
@@ -900,6 +922,23 @@ async def async_load_import_state(hass: HomeAssistant, entry_id: str) -> ImportS
                 raise
             except Exception:  # noqa: BLE001 - a failed parked write left the last good file intact
                 _LOGGER.debug("Prior import state save failed before reload for %s", entry_id[:8])
+        if state.deferred_snapshot is not None and state.deferred_obj is not None:
+            # The parked write finished and a newer snapshot is still waiting
+            # for the follower. Land it before the read, or this load binds a
+            # new object and the follower discards that snapshot as stale.
+            snap = state.deferred_snapshot
+            obj = state.deferred_obj
+            state.deferred_snapshot = None
+            state.deferred_obj = None
+            await _write_payload_locked(
+                hass,
+                entry_id,
+                obj,
+                critical=True,
+                snapshot=snap,
+                state=state,
+                identity_obj=obj,
+            )
         raw = await store.async_load()
         result = ImportStoreData.from_dict(raw)
         # Bind the returned instance as the canonical object for the new
@@ -979,6 +1018,7 @@ async def _restore_prior_payload(
     prior_payload: dict[str, Any],
     state: _SaveState,
     expect_epoch: int,
+    expect_generation: int,
     *,
     assume_lock: bool = False,
 ) -> None:
@@ -986,7 +1026,8 @@ async def _restore_prior_payload(
 
     Carries the ORIGINAL bound object (identity-exempt in the write core). A
     newer completed reset (epoch moved past expect_epoch) owns the file —
-    skip rather than resurrect over it. With assume_lock=True the caller
+    skip rather than resurrect over it. A checkpoint that landed after this
+    restore was scheduled also owns the file. With assume_lock=True the caller
     already holds state.lock (timeout branch inside the clear); otherwise
     the lock is acquired here (scheduled cancellation recovery).
     """
@@ -994,7 +1035,7 @@ async def _restore_prior_payload(
         _LOGGER.debug("Skipping pre-reset payload restore for %s: newer reset ran", entry_id[:8])
         return
     if assume_lock:
-        await _restore_locked(hass, entry_id, prior_obj, prior_payload, state, expect_epoch)
+        await _restore_locked(hass, entry_id, prior_obj, prior_payload, state, expect_epoch, expect_generation)
         return
     async with state.lock:
         # Recheck under the lock: since the pre-lock guard ran, a newer reset
@@ -1002,7 +1043,7 @@ async def _restore_prior_payload(
         # clear_epoch, and persist empty state — that newer reset owns the
         # file and must stay authoritative over this pre-reset payload.
         # (The locked core re-checks per attempt below as well.)
-        await _restore_locked(hass, entry_id, prior_obj, prior_payload, state, expect_epoch)
+        await _restore_locked(hass, entry_id, prior_obj, prior_payload, state, expect_epoch, expect_generation)
 
 
 _IMPORT_STATE_RESTORE_WARN_EVERY = 5
@@ -1015,6 +1056,7 @@ async def _restore_locked(
     prior_payload: dict[str, Any],
     state: _SaveState,
     expect_epoch: int,
+    expect_generation: int,
 ) -> None:
     """Locked restore core: retry until the pre-reset payload actually lands.
 
@@ -1032,6 +1074,12 @@ async def _restore_locked(
     while True:
         if state.clear_epoch != expect_epoch:
             _LOGGER.debug("Skipping pre-reset payload restore for %s: newer reset ran", entry_id[:8])
+            return
+        if state.persist_generation != expect_generation:
+            _LOGGER.debug(
+                "Skipping pre-reset payload restore for %s: a newer checkpoint landed",
+                entry_id[:8],
+            )
             return
         result = await _write_payload_locked(
             hass,
@@ -1124,6 +1172,7 @@ async def async_clear_import_state(hass: HomeAssistant, entry_id: str) -> None:
                         prior_payload,
                         state,
                         expect_epoch=state.clear_epoch,
+                        expect_generation=state.persist_generation,
                     ),
                     name=f"{DOMAIN}_import_state_restore_{entry_id[:8]}",
                 )
@@ -1150,6 +1199,7 @@ async def async_clear_import_state(hass: HomeAssistant, entry_id: str) -> None:
                         prior_payload,
                         state,
                         expect_epoch=state.clear_epoch,
+                        expect_generation=state.persist_generation,
                     ),
                     name=f"{DOMAIN}_import_state_restore_{entry_id[:8]}",
                 )

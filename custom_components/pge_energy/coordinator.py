@@ -1154,6 +1154,16 @@ class PGECoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self._setup_refresh_claimed:
             self._setup_refresh_claimed = False
             self._initial_refresh_suppressed = False
+        elif self._refresh_job_active:
+            # Manual refresh is outside the reload cooldown. A stalled
+            # checkpoint write still waits, and the tracked job must not stay
+            # busy after that wait returns the retained payload.
+            if import_state_backoff_remaining(self.entry.entry_id) > 0:
+                self.note_refresh_suppressed()
+                self._refresh_suppressed = True
+                self.fail_sync_job("PGE import state save still stalled")
+                return self._retained_poll_payload()
+            self._initial_refresh_suppressed = False
         elif not self.claim_network_refresh():
             self.note_refresh_suppressed()
             self._refresh_suppressed = True
