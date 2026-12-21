@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from homeassistant.helpers.update_coordinator import UpdateFailed
 
-from custom_components.pge_energy.coordinator import PGECoordinator
+from custom_components.pge_energy.coordinator import PGECoordinator, clear_refresh_admission
 from custom_components.pge_energy.exceptions import (
     PGEAuthenticationError,
     PGECaptchaUnsupportedError,
@@ -1258,6 +1258,7 @@ async def test_auth_reauth_debounce_resets_after_success():
     coord.auth_manager.ensure_valid_token = AsyncMock(side_effect=auth_error)
 
     await coord._async_update_data()
+    clear_refresh_admission()
     await coord._async_update_data()
     await _drain(tasks)
     assert len(tasks) == 1
@@ -1265,6 +1266,7 @@ async def test_auth_reauth_debounce_resets_after_success():
 
     coord._reauth_requested = True
     coord.auth_manager.ensure_valid_token = AsyncMock(side_effect=PGECaptchaUnsupportedError(_CAPTCHA_REASON))
+    clear_refresh_admission()
     await coord._async_update_data()
     await _drain(tasks)
     assert len(tasks) == 1
@@ -1292,6 +1294,7 @@ async def test_auth_reauth_debounce_resets_after_success():
         patch("custom_components.pge_energy.coordinator.async_save_import_state", AsyncMock(return_value=True)),
         patch("custom_components.pge_energy.coordinator.async_run_billing_sync", AsyncMock()),
     ):
+        clear_refresh_admission()
         await coord._async_update_data()
     await _drain(tasks)
     assert coord._reauth_requested is False
@@ -1299,6 +1302,7 @@ async def test_auth_reauth_debounce_resets_after_success():
     assert coord.auth_manager.ensure_valid_token.await_args_list[0].kwargs.get("force") is True
 
     coord.auth_manager.ensure_valid_token = AsyncMock(side_effect=auth_error)
+    clear_refresh_admission()
     await coord._async_update_data()
     await _drain(tasks)
     assert len(tasks) == 2
@@ -1357,6 +1361,7 @@ async def test_auth_failure_preserves_retained_snapshots():
         coord.client.get_usage = AsyncMock(side_effect=PGEAuthenticationError("Token expired or invalid"))
         coord.auth_manager.force_renew = AsyncMock(side_effect=PGEAuthenticationError("Token expired or invalid"))
         coord._refresh_job_active = False
+        clear_refresh_admission()
         await coord._async_update_data()
     await _drain(tasks)
 
