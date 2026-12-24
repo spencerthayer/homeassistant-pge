@@ -101,7 +101,8 @@ async def async_clear_entry_statistics(hass: HomeAssistant, account_key: str) ->
     done = asyncio.Event()
 
     def _on_done() -> None:
-        done.set()
+        # The recorder invokes on_done on its own thread.
+        hass.loop.call_soon_threadsafe(done.set)
 
     try:
         get_instance(hass).async_clear_statistics(statistic_ids, on_done=_on_done)
